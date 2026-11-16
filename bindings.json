@@ -2,9 +2,7 @@
 {
   "bindings": [
     {"context": "endpoint/normal", "bindings": [
-      {"key": "d a", "action": "endpoint.archive", "hidden": true},
       {"key": "n", "action": "endpoint.create", "hidden": true},
-      {"key": "d d", "action": "endpoint.delete", "hidden": true},
       {"key": "m", "action": "endpoint.edit", "hidden": true},
       {"key": "M", "action": "endpoint.get", "hidden": true},
       {"key": "U", "action": "endpoint.history", "hidden": true},
