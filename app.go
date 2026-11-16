@@ -108,6 +108,9 @@ func newApp(in io.Reader, out, errOut io.Writer, scan scanner, meta func(context
 	a.r.Define("endpoint").Mode("normal").
 		Bind("r", ochazuke.Do("service.refresh")).
 		Bind("o", ochazuke.Do("endpoint.open"))
+	if err := loadDefaultBindings(a.r); err != nil {
+		return nil, err
+	}
 	if err := ocli.DeclarePage(a.r, servicesPage()); err != nil {
 		return nil, err
 	}
