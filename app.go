@@ -5,148 +5,53 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"os/exec"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
-
-	"ofam.dev/ochazuke"
-	ocli "ofam.dev/ochazuke/cli"
 )
 
-const (
-	pageID = "services"
-	listID = "services/endpoints"
-)
-
-// App owns the last discovery snapshot. A CLI call collects a fresh one on
-// first use (each call is a fresh process); the TUI keeps the snapshot it
-// last landed and replaces it only through service.refresh.
+// App owns discovery dependencies and the last snapshot.
+// A CLI call collects a fresh snapshot on first use; the TUI keeps the snapshot
+// it last landed and replaces it only through service.refresh.
 type App struct {
-	r           *ochazuke.Runtime
 	in          io.Reader
 	out, errOut io.Writer
 	scan        scanner
 	metadata    func(context.Context) metadata
 	opener      func(context.Context, string) error
-	snapshot    Snapshot
-	loaded      bool
-	tui         bool
-	// changed tells a mounted page to reload its rows from the snapshot.
-	changed func()
+	killer      func(context.Context, Service, syscall.Signal) error
+	clipboard   func(string) error
+
+	snapshot   Snapshot
+	loaded     bool
+	loadOnOpen bool
+	provenance bool
 }
 
-// Columns drop from the largest Priority first; 0 never drops.
-var endpointColumns = []ochazuke.Column{
-	{Title: "Program", Max: 18},
-	{Title: "PID", Width: 7, Align: ochazuke.AlignRight},
-	{Title: "Endpoint", Max: 30},
-	{Title: "Cwd", Max: 40, Priority: 1},
-	{Title: "Pane", Max: 22, Priority: 2},
-	{Title: "Agent", Max: 14, Priority: 3},
-	{Title: "Project", Max: 18, Priority: 4},
-}
-
-var serviceColumns = []ochazuke.Column{
-	{Title: "Program", Max: 18},
-	{Title: "PID", Width: 7, Align: ochazuke.AlignRight},
-	{Title: "Endpoints", Max: 40, Priority: 1},
-	{Title: "Cwd", Max: 40, Priority: 2},
-	{Title: "Provenance", Max: 40, Priority: 3},
-}
-
-var detailFields = []string{
-	"program", "pid", "url_hint", "transport", "family", "address", "port", "status",
-	"cwd", "cwd_status", "identity_status", "stale", "observed_at",
-	"origin_pane", "origin_agent", "origin_harness", "origin_project", "origin_source", "origin_observed_at",
-	"current_pane", "current_project", "current_conversation", "current_status",
-	"provenance_status", "scan_complete", "scan_restricted", "scan_problems",
-}
-
-// Namespace is the singular namespace o-services declares (lexicon plan):
-// its operations are service.<noun>.<verb> and a host mounts its catalog
-// under it.
-const Namespace = "service"
-
-func init() {
-	if err := ochazuke.DeclareNamespace(Namespace); err != nil {
-		panic(err)
+func newApp(
+	in io.Reader,
+	out, errOut io.Writer,
+	scan scanner,
+	meta func(context.Context) metadata,
+	opener func(context.Context, string) error,
+) *App {
+	return &App{
+		in:         in,
+		out:        out,
+		errOut:     errOut,
+		scan:       scan,
+		metadata:   meta,
+		opener:     opener,
+		killer:     killProcess,
+		clipboard:  copyToClipboard,
+		loadOnOpen: true,
+		provenance: true,
 	}
-}
-
-func newApp(in io.Reader, out, errOut io.Writer, scan scanner, meta func(context.Context) metadata, opener func(context.Context, string) error) (*App, error) {
-	a := &App{in: in, out: out, errOut: errOut, scan: scan, metadata: meta, opener: opener}
-	a.r = ochazuke.NewRuntime()
-	a.r.Config().App = "o-services"
-	if err := a.r.DeclareSetting(
-		ochazuke.Setting{Name: "services.load-on-open", Type: ochazuke.SettingBoolean, Default: true, Description: "Discover services when the TUI opens; off opens a not-loaded page until service.refresh"},
-		ochazuke.Setting{Name: "services.provenance", Type: ochazuke.SettingBoolean, Default: true, Description: "Read TUIOS pane/agent and mtm project metadata to attribute services; off makes no metadata calls and shows provenance disabled"},
-	); err != nil {
-		return nil, err
-	}
-	id := func(noun string) ochazuke.Parameter {
-		return ochazuke.Parameter{Type: "string", Required: true, Noun: noun, Description: "The exact " + noun + " id (from " + noun + " list); defaults to the selected row", From: ochazuke.SourceRow}
-	}
-	a.r.Define("endpoint").Verb("list", a.listEndpoints, "List local endpoints: one row per listening TCP or bound UDP socket of one process").Rows("endpoint").Fetch().Quiet()
-	a.r.Define("endpoint").Verb("show", a.showEndpoint, "Show an endpoint with its process, cwd and provenance").Positional("id")
-	a.r.Define("endpoint").Verb("open", a.openEndpoint, "Open a TCP endpoint in the browser with an explicit http or https scheme, after revalidating its process").Positional("id", "scheme")
-	a.r.Define("service").Main().Verb("refresh", a.refresh, "Discover local TCP listeners and bound UDP sockets again").OfCollection()
-	a.r.Define("service").Verb("list", a.listServices, "List processes with at least one listening or bound socket").Rows("service").Fetch().Quiet()
-	a.r.Define("service").Verb("show", a.showService, "Show a service process with its endpoints and provenance").Positional("id")
-	a.setParams("endpoint.show", map[string]ochazuke.Parameter{"id": id("endpoint")})
-	a.setParams("endpoint.open", map[string]ochazuke.Parameter{
-		"id":     id("endpoint"),
-		"scheme": {Type: "string", Required: true, Enum: []string{"http", "https"}, Description: "Web scheme to open; a port does not say which protocol it speaks"},
-	})
-	a.setParams("service.show", map[string]ochazuke.Parameter{"id": id("service")})
-	if err := a.r.AddVerbCheck("endpoint.open", ochazuke.VerbCheck{Name: "browser-target", Check: a.confirmOpen}); err != nil {
-		return nil, err
-	}
-	a.r.Define("endpoint").Columns(endpointColumns...).Props(factProps("endpoint", endpointFields)...).Store(a.endpointStore())
-	a.r.Define("service").Columns(serviceColumns...).Props(factProps("service", serviceFields)...).Store(a.serviceStore())
-	// Every key is a binding row; help and the footer read them.
-	a.r.Define("endpoint").Mode("normal").
-		Bind("r", ochazuke.Do("service.refresh")).
-		Bind("o", ochazuke.Do("endpoint.open"))
-	if err := loadDefaultBindings(a.r); err != nil {
-		return nil, err
-	}
-	if err := ocli.DeclarePage(a.r, servicesPage()); err != nil {
-		return nil, err
-	}
-	return a, nil
-}
-
-func (a *App) setParams(key string, params map[string]ochazuke.Parameter) {
-	op := a.r.Operations.At(ochazuke.Key(key))
-	op.Parameters = params
-	a.r.Operations.Set(op)
-}
-
-func servicesPage() ocli.CatalogPage {
-	return ocli.CatalogPage{
-		ID: pageID, Title: "Services", Layout: ocli.LayoutSplit,
-		Lists:  []ocli.CatalogList{{ID: listID, Noun: "endpoint", Source: "endpoint.list", Title: "Local endpoints"}},
-		Detail: &ocli.CatalogDetail{Fields: detailFields},
-	}
-}
-
-func (a *App) shell() *ocli.Shell {
-	sh := ocli.New(a.r, "o-services", a.in, a.out, a.errOut)
-	sh.Version = version
-	return sh
-}
-
-// current is the snapshot verbs read. CLI: discover now, once per process.
-// TUI: the last landed snapshot; discovery runs only off the loop.
-func (a *App) current(ctx context.Context) (Snapshot, error) {
-	if !a.loaded && !a.tui {
-		a.apply(a.collect(ctx, Snapshot{}, a.r.Settings().Bool("services.provenance")))
-	}
-	if !a.loaded {
-		return Snapshot{}, errors.New("services are not loaded yet; run service.refresh (r)")
-	}
-	return a.snapshot, nil
 }
 
 func (a *App) collect(ctx context.Context, old Snapshot, provenance bool) Snapshot {
@@ -154,12 +59,12 @@ func (a *App) collect(ctx context.Context, old Snapshot, provenance bool) Snapsh
 	defer cancel()
 	next := a.scan.Discover(ctx)
 	var meta metadata
-	if provenance {
+	if provenance && a.metadata != nil {
 		meta = a.metadata(ctx)
 		enrich(&next, meta, a.scan.Process)
 	}
 	next = reconcile(old, next, provenance)
-	if provenance {
+	if provenance && a.metadata != nil {
 		refreshRetainedContext(&next, meta)
 	}
 	return next
@@ -167,36 +72,24 @@ func (a *App) collect(ctx context.Context, old Snapshot, provenance bool) Snapsh
 
 func (a *App) apply(s Snapshot) {
 	a.snapshot, a.loaded = s, true
-	if a.changed != nil {
-		a.changed()
-	}
 }
 
-func (a *App) refresh(c ochazuke.Ctx) ochazuke.Result {
-	old, provenance := a.snapshot, a.r.Settings().Bool("services.provenance")
-	if !a.tui {
-		a.apply(a.collect(background(), old, provenance))
-		return ochazuke.Done(a.summary())
+// current returns the loaded snapshot, discovering once if not yet loaded.
+func (a *App) current(ctx context.Context) (Snapshot, error) {
+	if !a.loaded {
+		a.apply(a.collect(ctx, Snapshot{}, a.provenance))
 	}
-	return ochazuke.Pending(func(ctx context.Context) (any, error) {
-		return a.collect(ctx, old, provenance), nil
-	}).ReplacingAt("app", "services-refresh").Then(func(c ochazuke.Ctx, v any, err error) {
-		if err != nil {
-			c.Error(err.Error())
-			return
-		}
-		a.apply(v.(Snapshot))
-		if !a.snapshot.Complete {
-			c.Error("Incomplete discovery: " + strings.Join(a.snapshot.Problems, "; "))
-		}
-	})
+	return a.snapshot, nil
 }
 
 func (a *App) summary() map[string]any {
 	return map[string]any{
-		"observed_at": a.snapshot.At.Format(time.RFC3339), "complete": a.snapshot.Complete,
-		"problems": nonNil(a.snapshot.Problems), "restricted": a.snapshot.Restricted,
-		"services": len(a.snapshot.Services), "endpoints": len(a.snapshot.Endpoints),
+		"observed_at": a.snapshot.At.Format(time.RFC3339),
+		"complete":    a.snapshot.Complete,
+		"problems":    nonNil(a.snapshot.Problems),
+		"restricted":  a.snapshot.Restricted,
+		"services":    len(a.snapshot.Services),
+		"endpoints":   len(a.snapshot.Endpoints),
 	}
 }
 
@@ -205,19 +98,6 @@ func nonNil(s []string) []string {
 		return []string{}
 	}
 	return s
-}
-
-// targetID is the id argument, else the selected row's.
-func targetID(c ochazuke.Ctx) string {
-	id := ochazuke.StringArg(c.Args, "id", "")
-	if id == "" && c.Instance != nil {
-		// A page row's Data is its row id.
-		id, _ = c.Instance.Data.(string)
-		if id == "" {
-			id = strings.TrimPrefix(c.Instance.ID, listID+"/")
-		}
-	}
-	return id
 }
 
 func (s Snapshot) service(id string) (Service, bool) {
@@ -242,97 +122,84 @@ func (s Snapshot) endpoint(id string) (Service, Endpoint, error) {
 	return Service{}, Endpoint{}, fmt.Errorf("endpoint %q is not present; list endpoints or refresh", id)
 }
 
-func (a *App) listEndpoints(c ochazuke.Ctx) ochazuke.Result {
-	s, err := a.current(background())
+func (a *App) validateAndOpen(ctx context.Context, svc Service, e Endpoint, scheme string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	target, err := validatedURL(ctx, svc, e, scheme, a.scan)
 	if err != nil {
-		return ochazuke.Failed(err)
+		return "", err
 	}
-	return ochazuke.Done(endpointRows(s))
+	if a.opener == nil {
+		return "", errors.New("no browser opener configured")
+	}
+	if err := a.opener(ctx, target); err != nil {
+		return "", err
+	}
+	return target, nil
 }
 
-func (a *App) listServices(c ochazuke.Ctx) ochazuke.Result {
-	s, err := a.current(background())
-	if err != nil {
-		return ochazuke.Failed(err)
+func (a *App) validateAndKill(ctx context.Context, svc Service, sig syscall.Signal) error {
+	if svc.Stale {
+		return errors.New("selected service is stale; refresh successfully before signalling")
 	}
-	return ochazuke.Done(serviceRows(s))
+	if !svc.Verified() {
+		return errors.New("selected service has no verified process birth")
+	}
+	now, err := a.scan.Process(svc.PID)
+	if err != nil || now.Birth != svc.Birth {
+		return errors.New("selected process exited or changed identity")
+	}
+	if a.killer == nil {
+		return errors.New("no process signaller configured")
+	}
+	return a.killer(ctx, svc, sig)
 }
 
-func (a *App) showEndpoint(c ochazuke.Ctx) ochazuke.Result {
-	s, err := a.current(background())
+func killProcess(_ context.Context, svc Service, sig syscall.Signal) error {
+	proc, err := os.FindProcess(svc.PID)
 	if err != nil {
-		return ochazuke.Failed(err)
+		return err
 	}
-	svc, e, err := s.endpoint(targetID(c))
-	if err != nil {
-		return ochazuke.Failed(err)
-	}
-	return ochazuke.Done(endpointData(s, svc, e))
+	return proc.Signal(sig)
 }
 
-func (a *App) showService(c ochazuke.Ctx) ochazuke.Result {
-	s, err := a.current(background())
-	if err != nil {
-		return ochazuke.Failed(err)
+func parseSignal(name string) (syscall.Signal, error) {
+	s := strings.ToUpper(strings.TrimSpace(name))
+	s = strings.TrimPrefix(s, "SIG")
+	switch s {
+	case "", "TERM":
+		return syscall.SIGTERM, nil
+	case "INT":
+		return syscall.SIGINT, nil
+	case "HUP":
+		return syscall.SIGHUP, nil
+	case "KILL":
+		return syscall.SIGKILL, nil
+	default:
+		return 0, fmt.Errorf("unsupported signal %q (use TERM, INT, HUP, or KILL)", name)
 	}
-	svc, ok := s.service(targetID(c))
-	if !ok {
-		return ochazuke.Failed(fmt.Errorf("service %q is not present; list services or refresh", targetID(c)))
-	}
-	return ochazuke.Done(serviceData(s, svc))
 }
 
-// confirmOpen refuses what cannot be opened and asks before the OS handoff,
-// naming the exact URL. The endpoint is revalidated after confirmation.
-func (a *App) confirmOpen(_ *ochazuke.Runtime, _ ochazuke.Context, args ochazuke.Arguments) ochazuke.Verdict {
-	s, err := a.current(background())
-	if err != nil {
-		return ochazuke.Refuse(err.Error())
-	}
-	svc, e, err := s.endpoint(ochazuke.StringArg(args, "id", ""))
-	if err != nil {
-		return ochazuke.Refuse(err.Error())
-	}
-	if svc.Stale || !svc.Verified() {
-		return ochazuke.Refuse("endpoint identity is unavailable or stale; refresh before opening")
-	}
-	target, err := browserURL(e, ochazuke.StringArg(args, "scheme", ""))
-	if err != nil {
-		return ochazuke.Refuse(err.Error())
-	}
-	return ochazuke.AskFirst("Open " + target + " in the browser? The endpoint is checked again first.")
-}
-
-func (a *App) openEndpoint(c ochazuke.Ctx) ochazuke.Result {
-	s, err := a.current(background())
-	if err != nil {
-		return ochazuke.Failed(err)
-	}
-	svc, e, err := s.endpoint(targetID(c))
-	if err != nil {
-		return ochazuke.Failed(err)
-	}
-	scheme := ochazuke.StringArg(c.Args, "scheme", "")
-	work := func(ctx context.Context) (any, error) {
-		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-		target, err := validatedURL(ctx, svc, e, scheme, a.scan)
-		if err != nil {
-			return nil, err
+func copyToClipboard(text string) error {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("pbcopy")
+	case "linux":
+		if _, err := exec.LookPath("wl-copy"); err == nil {
+			cmd = exec.Command("wl-copy")
+		} else if _, err := exec.LookPath("xclip"); err == nil {
+			cmd = exec.Command("xclip", "-selection", "clipboard")
+		} else if _, err := exec.LookPath("xsel"); err == nil {
+			cmd = exec.Command("xsel", "--clipboard", "--input")
+		} else {
+			return errors.New("no clipboard utility found (wl-copy, xclip, or xsel)")
 		}
-		if err := a.opener(ctx, target); err != nil {
-			return nil, err
-		}
-		return map[string]string{"opened": target}, nil
+	default:
+		return fmt.Errorf("clipboard unsupported on %s", runtime.GOOS)
 	}
-	if !a.tui {
-		v, err := work(background())
-		if err != nil {
-			return ochazuke.Failed(err)
-		}
-		return ochazuke.Done(v)
-	}
-	return ochazuke.Pending(work)
+	cmd.Stdin = strings.NewReader(text)
+	return cmd.Run()
 }
 
 func endpointLabel(e Endpoint) string {
@@ -341,6 +208,15 @@ func endpointLabel(e Endpoint) string {
 		host = "[" + host + "]"
 	}
 	return e.Transport + " " + host + ":" + strconv.Itoa(int(e.Port))
+}
+
+func endpointYankText(e Endpoint) string {
+	if e.Transport == "tcp" {
+		if u, err := browserURL(e, "http"); err == nil {
+			return u
+		}
+	}
+	return endpointLabel(e)
 }
 
 func shortRef(ref string) string {
@@ -381,23 +257,42 @@ func endpointData(s Snapshot, svc Service, e Endpoint) map[string]any {
 
 func serviceData(s Snapshot, svc Service) map[string]any {
 	d := map[string]any{
-		"id": svc.ID, "label": svc.Command, "program": svc.Command, "pid": svc.PID,
-		"cwd": svc.CWD, "cwd_status": svc.CWDStatus, "identity_status": svc.IdentityStatus,
-		"stale": svc.Stale, "observed_at": svc.ObservedAt.Format(time.RFC3339),
-		"provenance_status": svc.ProvenanceStatus,
-		"scan_complete":     s.Complete, "scan_restricted": s.Restricted,
-		"scan_problems": strings.Join(s.Problems, "; "),
-		"origin_pane":   "unknown", "origin_agent": "unknown", "origin_harness": "unknown", "origin_project": "unknown",
-		"current_pane": svc.Current.Pane, "current_project": svc.Current.Project,
-		"current_conversation": svc.Current.Conversation, "current_status": svc.Current.Status,
+		"id":                   svc.ID,
+		"label":                svc.Command,
+		"program":              svc.Command,
+		"pid":                  svc.PID,
+		"cwd":                  svc.CWD,
+		"cwd_status":           svc.CWDStatus,
+		"identity_status":      svc.IdentityStatus,
+		"stale":                svc.Stale,
+		"observed_at":          svc.ObservedAt.Format(time.RFC3339),
+		"provenance_status":    svc.ProvenanceStatus,
+		"scan_complete":        s.Complete,
+		"scan_restricted":      s.Restricted,
+		"scan_problems":        strings.Join(s.Problems, "; "),
+		"origin_pane":          "unknown",
+		"origin_agent":         "unknown",
+		"origin_harness":       "unknown",
+		"origin_project":       "unknown",
+		"current_pane":         svc.Current.Pane,
+		"current_project":      svc.Current.Project,
+		"current_conversation": svc.Current.Conversation,
+		"current_status":       svc.Current.Status,
 	}
 	if svc.Verified() {
-		d["birth"] = map[string]any{"boot_id": svc.BootID, "start_kind": svc.StartKind, "start_value": svc.StartValue}
+		d["birth"] = map[string]any{
+			"boot_id":     svc.BootID,
+			"start_kind":  svc.StartKind,
+			"start_value": svc.StartValue,
+		}
 	}
 	if o := svc.Origin; o != nil {
-		d["origin_pane"], d["origin_source"], d["origin_observed_at"] = o.Pane, o.Source, o.At.Format(time.RFC3339)
+		d["origin_pane"] = o.Pane
+		d["origin_source"] = o.Source
+		d["origin_observed_at"] = o.At.Format(time.RFC3339)
 		if o.Agent != "" {
-			d["origin_agent"], d["origin_harness"] = o.Agent, o.Harness
+			d["origin_agent"] = o.Agent
+			d["origin_harness"] = o.Harness
 		}
 		if o.Project != "" {
 			d["origin_project"] = o.Project
@@ -414,42 +309,109 @@ func serviceData(s Snapshot, svc Service) map[string]any {
 	return d
 }
 
-func endpointRows(s Snapshot) []ocli.Row {
-	rows := make([]ocli.Row, 0, len(s.Endpoints))
-	for _, e := range s.Endpoints {
-		svc, ok := s.service(e.Service)
-		if !ok {
-			continue
-		}
-		d := endpointData(s, svc, e)
-		pane, agent, project := originCells(svc)
-		cwd := svc.CWD
-		if svc.CWDStatus != "available" {
-			cwd = "(" + svc.CWDStatus + ")"
-		}
-		program := svc.Command
-		if svc.Stale {
-			program = "(stale) " + program
-		}
-		rows = append(rows, ocli.Row{Noun: "endpoint", ID: e.ID, Label: fmt.Sprint(d["label"]), Data: d,
-			Cells: []string{program, strconv.Itoa(svc.PID), endpointLabel(e), cwd, pane, agent, project}})
+func cwdDisplay(svc Service) string {
+	if svc.CWDStatus == "available" && svc.CWD != "" {
+		return svc.CWD
 	}
-	return rows
+	if svc.CWDStatus != "" {
+		return "(" + svc.CWDStatus + ")"
+	}
+	return "(unavailable)"
 }
 
-func serviceRows(s Snapshot) []ocli.Row {
-	rows := make([]ocli.Row, 0, len(s.Services))
-	for _, svc := range s.Services {
-		d := serviceData(s, svc)
-		eps, _ := d["endpoints"].([]string)
-		cwd := svc.CWD
-		if svc.CWDStatus != "available" {
-			cwd = "(" + svc.CWDStatus + ")"
-		}
-		rows = append(rows, ocli.Row{Noun: "service", ID: svc.ID, Label: svc.Command, Data: d,
-			Cells: []string{svc.Command, strconv.Itoa(svc.PID), strings.Join(eps, ", "), cwd, svc.ProvenanceStatus}})
+func endpointMarkdown(s Snapshot, svc Service, e Endpoint) string {
+	var b strings.Builder
+	title := svc.Command
+	if svc.Stale {
+		title = "(stale) " + title
 	}
-	return rows
-}
+	fmt.Fprintf(&b, "# %s · %s\n\n", title, endpointLabel(e))
+	if svc.Stale {
+		b.WriteString("> **Stale** — retained from an earlier scan after an incomplete refresh; press `r` to refresh before opening or signalling.\n\n")
+	}
 
-func background() context.Context { return context.Background() }
+	b.WriteString("## Endpoint\n\n")
+	fmt.Fprintf(&b, "- **Transport:** `%s` (%s)\n", e.Transport, e.Family)
+	fmt.Fprintf(&b, "- **Address:** `%s:%d`\n", e.Address, e.Port)
+	fmt.Fprintf(&b, "- **State:** `%s`\n", e.Status)
+	if e.Transport == "tcp" {
+		if u, err := browserURL(e, "http"); err == nil {
+			fmt.Fprintf(&b, "- **URL Hint:** `%s` _(choose http or https when opening with `w`)_\n", strings.TrimPrefix(u, "http://"))
+		}
+	} else {
+		b.WriteString("- **URL Hint:** _not openable (UDP bound socket)_\n")
+	}
+	fmt.Fprintf(&b, "- **ID:** `%s`\n", e.ID)
+
+	b.WriteString("\n## Process\n\n")
+	fmt.Fprintf(&b, "- **Program:** `%s`\n", svc.Command)
+	fmt.Fprintf(&b, "- **PID:** `%d`\n", svc.PID)
+	fmt.Fprintf(&b, "- **CWD:** `%s` _(%s)_\n", cwdDisplay(svc), svc.CWDStatus)
+	fmt.Fprintf(&b, "- **Identity:** `%s`\n", svc.IdentityStatus)
+	if svc.Verified() {
+		fmt.Fprintf(&b, "- **Birth:** `%s` · `%s=%s`\n", svc.BootID, svc.StartKind, svc.StartValue)
+	}
+	if !svc.ObservedAt.IsZero() {
+		fmt.Fprintf(&b, "- **Observed:** `%s`\n", svc.ObservedAt.Format(time.RFC3339))
+	}
+
+	// Sibling endpoints on this same process.
+	var siblings []string
+	for _, other := range s.Endpoints {
+		if other.Service == svc.ID && other.ID != e.ID {
+			siblings = append(siblings, endpointLabel(other))
+		}
+	}
+	if len(siblings) > 0 {
+		sort.Strings(siblings)
+		fmt.Fprintf(&b, "- **Other Endpoints:** `%s`\n", strings.Join(siblings, "`, `"))
+	}
+
+	b.WriteString("\n## Provenance\n\n")
+	fmt.Fprintf(&b, "- **Status:** %s\n", svc.ProvenanceStatus)
+	if o := svc.Origin; o != nil {
+		fmt.Fprintf(&b, "- **Origin Pane:** `%s`\n", o.Pane)
+		if o.Harness != "" {
+			fmt.Fprintf(&b, "- **Origin Agent:** `%s` (`%s`)\n", o.Harness, o.Agent)
+		} else {
+			b.WriteString("- **Origin Agent:** unknown\n")
+		}
+		if o.Project != "" {
+			fmt.Fprintf(&b, "- **Origin Project:** `%s`\n", o.Project)
+		} else {
+			b.WriteString("- **Origin Project:** unknown\n")
+		}
+		fmt.Fprintf(&b, "- **Origin Source:** `%s` (%s)\n", o.Source, o.At.Format(time.RFC3339))
+	} else {
+		b.WriteString("- **Origin Pane:** unknown\n")
+		b.WriteString("- **Origin Agent:** unknown\n")
+		b.WriteString("- **Origin Project:** unknown\n")
+	}
+	if svc.Current.Pane != "" || svc.Current.Status != "" {
+		if svc.Current.Pane != "" {
+			fmt.Fprintf(&b, "- **Current Pane:** `%s`\n", svc.Current.Pane)
+		}
+		if svc.Current.Project != "" {
+			fmt.Fprintf(&b, "- **Current Project:** `%s`\n", svc.Current.Project)
+		}
+		if svc.Current.Conversation != "" {
+			fmt.Fprintf(&b, "- **Current Conversation:** `%s`\n", svc.Current.Conversation)
+		}
+		if svc.Current.Status != "" {
+			fmt.Fprintf(&b, "- **Current Context:** %s\n", svc.Current.Status)
+		}
+	}
+
+	if !s.Complete || s.Restricted > 0 {
+		b.WriteString("\n## Scan Notes\n\n")
+		fmt.Fprintf(&b, "- **Complete:** `%v`\n", s.Complete)
+		if s.Restricted > 0 {
+			fmt.Fprintf(&b, "- **Restricted Processes:** %d _(not readable by this user)_\n", s.Restricted)
+		}
+		for _, prob := range s.Problems {
+			fmt.Fprintf(&b, "- **Problem:** %s\n", prob)
+		}
+	}
+
+	return strings.TrimRight(b.String(), "\n")
+}

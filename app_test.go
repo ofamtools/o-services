@@ -5,14 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"syscall"
 	"testing"
-
-	"ofam.dev/ochazuke"
-	ocli "ofam.dev/ochazuke/cli"
 )
 
-// testApp runs the real runtime and CLI shell over a fixture host, with its
-// config under a temp dir so no owner settings are read.
+// testApp runs the real CLI app over a fixture host, with its config under a
+// temp dir so no owner settings are read and no real browser/process/clipboard
+// actions occur.
 func testApp(t *testing.T, f fixtureScanner, meta func(context.Context) metadata, opened *[]string) (*App, *bytes.Buffer) {
 	t.Helper()
 	dir := t.TempDir()
@@ -21,11 +20,15 @@ func testApp(t *testing.T, f fixtureScanner, meta func(context.Context) metadata
 	t.Setenv("XDG_STATE_HOME", dir+"/state")
 	t.Setenv("XDG_DATA_HOME", dir+"/data")
 	var out, errOut bytes.Buffer
-	opener := func(_ context.Context, url string) error { *opened = append(*opened, url); return nil }
-	a, err := newApp(strings.NewReader(""), &out, &errOut, f, meta, opener)
-	if err != nil {
-		t.Fatal(err)
+	opener := func(_ context.Context, url string) error {
+		if opened != nil {
+			*opened = append(*opened, url)
+		}
+		return nil
 	}
+	a := newApp(strings.NewReader(""), &out, &errOut, f, meta, opener)
+	a.killer = func(context.Context, Service, syscall.Signal) error { return nil }
+	a.clipboard = func(string) error { return nil }
 	return a, &out
 }
 
@@ -49,8 +52,7 @@ func TestOpenUsesTheSelectedEndpoint(t *testing.T) {
 	f, _, _, b, u := twoPortService()
 	var opened []string
 	a, _ := testApp(t, f, func(context.Context) metadata { return metadata{Problem: "no daemon"} }, &opened)
-	sh := a.shell()
-	if err := sh.Run(context.Background(), []string{"endpoint", "open", b.ID, "http", "--yes"}); err != nil {
+	if err := a.RunCLI([]string{"endpoint", "open", b.ID, "http", "--yes"}); err != nil {
 		t.Fatal(err)
 	}
 	if len(opened) != 1 || opened[0] != "http://[::1]:9090/" {
@@ -60,8 +62,9 @@ func TestOpenUsesTheSelectedEndpoint(t *testing.T) {
 		{"endpoint", "open", u.ID, "http", "--yes"},
 		{"endpoint", "open", "missing/tcp/ipv4/127.0.0.1/1", "http", "--yes"},
 		{"endpoint", "open", b.ID, "--yes"},
+		{"open", u.ID, "https", "--yes"},
 	} {
-		if err := a.shell().Run(context.Background(), args); err == nil {
+		if err := a.RunCLI(args); err == nil {
 			t.Errorf("%v opened", args)
 		}
 	}
@@ -81,25 +84,20 @@ func TestOpenRefusesAReplacedProcess(t *testing.T) {
 	}
 	f.process.StartValue = "11"
 	a.scan = f
-	if err := a.shell().Run(context.Background(), []string{"endpoint", "open", a8080.ID, "http", "--yes"}); err == nil || len(opened) != 0 {
+	if err := a.RunCLI([]string{"endpoint", "open", a8080.ID, "http", "--yes"}); err == nil || len(opened) != 0 {
 		t.Fatalf("replacement opened: err=%v opened=%v", err, opened)
 	}
 }
 
-// services.provenance off makes no metadata call and says so on each row.
+// --no-provenance makes no metadata call and says so on each row.
 func TestProvenanceSettingOff(t *testing.T) {
 	f, _, _, _, _ := twoPortService()
 	var opened []string
 	a, out := testApp(t, f, noMetadata(t), &opened)
-	if err := a.r.Settings().Set("services.provenance", false); err != nil {
+	if err := a.RunCLI([]string{"endpoint", "list", "--no-provenance", "--json"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.shell().Run(context.Background(), []string{"endpoint", "list"}); err != nil {
-		t.Fatal(err)
-	}
-	var rows []struct {
-		Data map[string]any `json:"data"`
-	}
+	var rows []map[string]any
 	if err := json.Unmarshal(out.Bytes(), &rows); err != nil {
 		t.Fatalf("%v: %s", err, out)
 	}
@@ -107,8 +105,8 @@ func TestProvenanceSettingOff(t *testing.T) {
 		t.Fatalf("rows = %d, want one per endpoint", len(rows))
 	}
 	for _, r := range rows {
-		if r.Data["provenance_status"] != "disabled" || r.Data["origin_pane"] != "unknown" {
-			t.Fatalf("row with provenance off: %v", r.Data)
+		if r["provenance_status"] != "disabled" || r["origin_pane"] != "unknown" {
+			t.Fatalf("row with provenance off: %v", r)
 		}
 	}
 }
@@ -119,11 +117,18 @@ func TestMissingProducerKeepsRowsUnknown(t *testing.T) {
 	f, _, _, _, _ := twoPortService()
 	var opened []string
 	a, out := testApp(t, f, func(context.Context) metadata { return metadata{Problem: "mtm agent scan: not running"} }, &opened)
-	if err := a.shell().Run(context.Background(), []string{"endpoint", "list"}); err != nil {
+	if err := a.RunCLI([]string{"list", "--json"}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "unknown: mtm agent scan: not running") || strings.Count(out.String(), `"noun":"endpoint"`) != 3 {
-		t.Fatalf("listing hid rows or the reason: %s", out)
+	var rows []map[string]any
+	if err := json.Unmarshal(out.Bytes(), &rows); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("rows = %d, want 3", len(rows))
+	}
+	if !strings.Contains(out.String(), "unknown: mtm agent scan: not running") {
+		t.Fatalf("listing hid provenance reason: %s", out)
 	}
 }
 
@@ -137,25 +142,122 @@ func TestPaneProjects(t *testing.T) {
 	}
 }
 
-func TestCatalogDeclaresSingularNamespace(t *testing.T) {
+func TestPortsAndShowResolveByPort(t *testing.T) {
 	f, _, _, _, _ := twoPortService()
-	var opened []string
-	a, _ := testApp(t, f, noMetadata(t), &opened)
-	b, e := ocli.Catalog(a.r, "o-services", "test")
-	if e != nil {
-		t.Fatal(e)
+	a, out := testApp(t, f, func(context.Context) metadata { return metadata{} }, nil)
+	if err := a.RunCLI([]string{"ports", "--transport", "tcp", "--json"}); err != nil {
+		t.Fatal(err)
 	}
-	var doc ocli.CatalogDoc
-	if e = json.Unmarshal(b, &doc); e != nil {
-		t.Fatal(e)
+	var ports []map[string]any
+	if err := json.Unmarshal(out.Bytes(), &ports); err != nil {
+		t.Fatalf("%v: %s", err, out)
 	}
-	if doc.Namespace != "service" || ochazuke.DefaultNamespace != "service" {
-		t.Fatalf("catalog namespace %q, default %q; want service", doc.Namespace, ochazuke.DefaultNamespace)
+	if len(ports) != 2 {
+		t.Fatalf("tcp ports = %d, want 2", len(ports))
 	}
-	if got, e := ocli.CatalogNamespace(doc, "o-services"); e != nil || got != "service" {
-		t.Fatal(got, e)
+	out.Reset()
+	if err := a.RunCLI([]string{"show", "8080", "--json"}); err != nil {
+		t.Fatal(err)
 	}
-	if op, ok := a.r.Operations.Find("service.list"); !ok || op.Key.Full() != "service.service.list" {
-		t.Fatal(op.Key, ok)
+	var detail map[string]any
+	if err := json.Unmarshal(out.Bytes(), &detail); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if int(detail["port"].(float64)) != 8080 {
+		t.Fatalf("show 8080 returned port %v", detail["port"])
+	}
+}
+
+func TestKillValidatesBirthBeforeSignalling(t *testing.T) {
+	f, svc, _, _, _ := twoPortService()
+	a, out := testApp(t, f, func(context.Context) metadata { return metadata{} }, nil)
+	var killed []int
+	a.killer = func(_ context.Context, s Service, sig syscall.Signal) error {
+		killed = append(killed, s.PID)
+		if sig != syscall.SIGTERM {
+			t.Errorf("got signal %v, want SIGTERM", sig)
+		}
+		return nil
+	}
+	if err := a.RunCLI([]string{"kill", svc.ID, "--yes", "--json"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(killed) != 1 || killed[0] != svc.PID {
+		t.Fatalf("killed = %v, want [%d]", killed, svc.PID)
+	}
+	// Mutated birth must be refused.
+	out.Reset()
+	f.process.StartValue = "999"
+	a.scan = f
+	if err := a.RunCLI([]string{"kill", svc.ID, "--yes"}); err == nil {
+		t.Fatal("mutated birth was signalled")
+	}
+}
+
+func TestExtensionProtocolAndBindingsCheck(t *testing.T) {
+	f, _, _, _, _ := twoPortService()
+	a, out := testApp(t, f, func(context.Context) metadata { return metadata{} }, nil)
+
+	if err := a.RunCLI([]string{"binding", "check", "--json"}); err != nil {
+		t.Fatalf("binding check failed: %v\n%s", err, out.String())
+	}
+	var report struct {
+		OK       bool `json:"ok"`
+		Errors   int  `json:"errors"`
+		Warnings int  `json:"warnings"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if !report.OK || report.Errors != 0 {
+		t.Fatalf("binding check report = %+v", report)
+	}
+
+	out.Reset()
+	if err := a.RunCLI([]string{"catalog"}); err != nil {
+		t.Fatalf("catalog failed: %v", err)
+	}
+	if !strings.Contains(out.String(), `"services.service"`) || !strings.Contains(out.String(), `"services.endpoint"`) {
+		t.Fatalf("catalog missing expected schemas: %s", out)
+	}
+
+	out.Reset()
+	if err := a.RunCLI([]string{"query", "--kind", "services.service", "server"}); err != nil {
+		t.Fatalf("query failed: %v", err)
+	}
+	if !strings.Contains(out.String(), `"services.service"`) {
+		t.Fatalf("query output missing services.service: %s", out)
+	}
+
+	out.Reset()
+	if err := a.RunCLI([]string{"query", "--kind", "services.endpoint", "8080"}); err != nil {
+		t.Fatalf("endpoint query failed: %v", err)
+	}
+	if !strings.Contains(out.String(), `"services.endpoint"`) {
+		t.Fatalf("endpoint query output missing services.endpoint: %s", out)
+	}
+
+	out.Reset()
+	if err := a.RunCLI([]string{"inspect", "actions", "--json"}); err != nil {
+		t.Fatalf("inspect actions failed: %v", err)
+	}
+	if !strings.Contains(out.String(), `"endpoint.open"`) || !strings.Contains(out.String(), `"input.kill.word.back"`) {
+		t.Fatalf("inspect actions missing expected specs: %s", out)
+	}
+
+	out.Reset()
+	if err := a.RunCLI([]string{"--version"}); err != nil {
+		t.Fatalf("--version failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "o-services "+version) {
+		t.Fatalf("unexpected version output: %s", out)
+	}
+
+	out.Reset()
+	if err := a.RunCLI([]string{"--smoke"}); err != nil {
+		t.Fatalf("--smoke failed: %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "checks passed") {
+		t.Fatalf("unexpected smoke output: %s", out)
 	}
 }

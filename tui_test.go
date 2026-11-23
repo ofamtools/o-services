@@ -3,121 +3,100 @@ package main
 import (
 	"context"
 	"strings"
+	"syscall"
 	"testing"
-	"time"
-
-	tea "charm.land/bubbletea/v2"
-	"github.com/charmbracelet/x/ansi"
-	"ofam.dev/ochazuke"
 )
 
-func press(p *page, key rune) {
-	p.Update(tea.KeyPressMsg{Code: key, Text: string(key)})
-}
-
-// o on a selected TCP endpoint asks for the scheme (never guessing one from
-// the port), and nothing reaches the opener before a choice and a yes.
+// w on a selected TCP endpoint asks for the scheme (never guessing one from
+// the port), then confirms naming the exact URL, and nothing reaches the opener
+// before a choice and a y.
 func TestOpenKeyAsksForTheSchemeThenConfirms(t *testing.T) {
 	f, _, _, _, _ := twoPortService()
 	var opened []string
 	a, _ := testApp(t, f, func(context.Context) metadata { return metadata{} }, &opened)
-	if err := a.r.Settings().Set("services.load-on-open", false); err != nil {
-		t.Fatal(err)
-	}
-	p, err := mountPage(a)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p.m.Width, p.m.Height = 140, 30
-	if frame := ansi.Strip(p.m.View().Content); !strings.Contains(frame, "Not loaded") {
+
+	// LoadOnOpen=false starts on a not-loaded page until r is pressed.
+	u := newUI(a, UIConfig{LoadOnOpen: false, Provenance: true})
+	sh, initCmd := newShell(u)
+	d := newDriver(sh, initCmd, 120, 30)
+
+	if frame := plain(sh.View().Content); !strings.Contains(frame, "Not loaded") {
 		t.Fatalf("load-on-open off did not show a not-loaded page:\n%s", frame)
 	}
-	p.Update(loadedMsg{a.collect(context.Background(), Snapshot{}, true)})
-	press(p, 'j') // the first row is the UDP socket; move to the TCP one
-	press(p, 'o')
-	frame := ansi.Strip(p.m.View().Content)
-	if !strings.Contains(frame, "scheme") {
-		t.Fatalf("o did not ask for the scheme:\n%s", frame)
+
+	// Press r to discover; first row sorted by port is udp 5353, second is tcp 8080.
+	d.keys("r")
+	if !pageOf(sh.State).Loaded || len(pageOf(sh.State).Grid.Rows) != 3 {
+		t.Fatalf("r did not load 3 endpoints: loaded=%v rows=%d", pageOf(sh.State).Loaded, len(pageOf(sh.State).Grid.Rows))
 	}
-	// Only the scheme is missing: the row supplied the endpoint id.
-	if strings.Count(frame, "(none)") != 1 {
-		t.Fatalf("the form did not take the selected endpoint:\n%s", frame)
+
+	// Attempting to open UDP row refuses without opening anything.
+	d.keys("w")
+	if len(sh.State.Modals) != 0 || len(opened) != 0 {
+		t.Fatalf("UDP row opened modal or browser: modals=%d opened=%v", len(sh.State.Modals), opened)
+	}
+
+	// Move to TCP 8080 row and press w -> scheme form modal.
+	d.keys("j", "w")
+	frame := plain(sh.View().Content)
+	if len(sh.State.Modals) != 1 || sh.State.Modals[0].ID != modalForm || !strings.Contains(frame, "scheme") {
+		t.Fatalf("w did not open scheme form:\n%s", frame)
 	}
 	if len(opened) != 0 {
-		t.Fatalf("opened before a scheme was chosen: %v", opened)
+		t.Fatalf("opened before scheme chosen: %v", opened)
 	}
-	// enter opens the scheme chooser, enter takes http, enter submits; the
-	// confirmation names the exact URL, and only y hands it to the opener.
-	for _, k := range []tea.KeyPressMsg{{Code: tea.KeyEnter}, {Code: tea.KeyEnter}, {Code: tea.KeyEnter}} {
-		_, cmd := p.Update(k)
-		drain(p, cmd, 0)
+
+	// Submit scheme (default http) -> confirm modal naming the exact URL.
+	d.keys("enter")
+	frame = plain(sh.View().Content)
+	if len(sh.State.Modals) != 1 || sh.State.Modals[0].ID != modalConfirm || !strings.Contains(frame, "Open http://127.0.0.1:8080/ in the browser?") {
+		t.Fatalf("no confirmation naming exact URL:\n%s", frame)
 	}
-	if frame := ansi.Strip(p.m.View().Content); !strings.Contains(frame, "Open http://127.0.0.1:8080/ in the browser?") || len(opened) != 0 {
-		t.Fatalf("no confirmation naming the URL (opened %v):\n%s", opened, frame)
+	if len(opened) != 0 {
+		t.Fatalf("opened before confirmation: %v", opened)
 	}
-	_, cmd := p.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
-	drain(p, cmd, 0)
+
+	// Confirm with y -> revalidates and calls fake opener once.
+	d.keys("y")
 	if len(opened) != 1 || opened[0] != "http://127.0.0.1:8080/" {
-		t.Fatalf("opened %v, want the selected endpoint once", opened)
+		t.Fatalf("opened %v, want [http://127.0.0.1:8080/]", opened)
 	}
 }
 
-// drain runs a command's messages back through the page, as the program
-// would, so pending work (the revalidation and the opener) completes.
-func drain(p *page, cmd tea.Cmd, depth int) {
-	if cmd == nil || depth > 8 {
-		return
-	}
-	// A timer (a notice's auto-dismiss) is not part of the flow: give each
-	// command a moment and drop one that is still waiting.
-	done := make(chan tea.Msg, 1)
-	go func() { done <- cmd() }()
-	var msg tea.Msg
-	select {
-	case msg = <-done:
-	case <-time.After(500 * time.Millisecond):
-		return
-	}
-	switch m := msg.(type) {
-	case nil:
-	case tea.BatchMsg:
-		for _, c := range m {
-			drain(p, c, depth+1)
+func TestYankAndKillActionsInTUI(t *testing.T) {
+	f, svc, _, _, _ := twoPortService()
+	a, _ := testApp(t, f, func(context.Context) metadata { return metadata{} }, nil)
+	var yanked []string
+	var killed []int
+	a.clipboard = func(s string) error { yanked = append(yanked, s); return nil }
+	a.killer = func(_ context.Context, s Service, sig syscall.Signal) error {
+		killed = append(killed, s.PID)
+		if sig != syscall.SIGTERM {
+			t.Errorf("got signal %v, want SIGTERM", sig)
 		}
-	default:
-		_, next := p.Update(m)
-		drain(p, next, depth+1)
+		return nil
 	}
-}
 
-// The id parameters declare the selected row (Parameter.From), so the
-// help's run of an unbound endpoint.open, with no binding from, asks only
-// for the scheme.
-func TestParameterSourceFillsTheEndpointID(t *testing.T) {
-	f, _, _, _, _ := twoPortService()
-	var opened []string
-	a, _ := testApp(t, f, func(context.Context) metadata { return metadata{} }, &opened)
-	if err := a.r.Settings().Set("services.load-on-open", false); err != nil {
-		t.Fatal(err)
+	u := newUI(a, UIConfig{LoadOnOpen: true, Provenance: true})
+	sh, initCmd := newShell(u)
+	d := newDriver(sh, initCmd, 120, 30)
+
+	// Move to TCP 8080 and yank.
+	d.keys("j", "y")
+	if len(yanked) != 1 || yanked[0] != "http://127.0.0.1:8080/" {
+		t.Fatalf("yanked = %v, want [http://127.0.0.1:8080/]", yanked)
 	}
-	for _, key := range []string{"endpoint.open", "endpoint.show", "service.show"} {
-		if got := a.r.Operations.At(ochazuke.Key(key)).Parameters["id"].From; got != ochazuke.SourceRow {
-			t.Errorf("%s id From %q", key, got)
-		}
+
+	// Press d d to open kill confirmation, then y to confirm.
+	d.keys("d", "d")
+	if len(sh.State.Modals) != 1 || sh.State.Modals[0].ID != modalConfirm {
+		t.Fatalf("d d did not open kill confirmation modal")
 	}
-	p, err := mountPage(a)
-	if err != nil {
-		t.Fatal(err)
+	if len(killed) != 0 {
+		t.Fatalf("killed before confirmation")
 	}
-	p.m.Width, p.m.Height = 140, 30
-	p.m.View()
-	p.Update(loadedMsg{a.collect(context.Background(), Snapshot{}, true)})
-	press(p, 'j')
-	if err := a.r.RunUnbound(a.r.BaseFocus(), ochazuke.Request{Noun: "endpoint", Verb: "open"}); err != nil {
-		t.Fatal(err)
-	}
-	frame := ansi.Strip(p.m.View().Content)
-	if !strings.Contains(frame, "scheme") || strings.Count(frame, "(none)") != 1 {
-		t.Fatalf("the form did not take the selected endpoint:\n%s", frame)
+	d.keys("y")
+	if len(killed) != 1 || killed[0] != svc.PID {
+		t.Fatalf("killed = %v, want [%d]", killed, svc.PID)
 	}
 }
