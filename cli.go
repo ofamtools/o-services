@@ -25,7 +25,7 @@ func (a *App) RunCLI(args []string) error {
 func (a *App) newOdenApp(args []string) *oden.App {
 	info := cli.AppInfo{
 		Name:         "o-services",
-		Version:      version,
+		Version:      Version,
 		Summary:      "List local listening TCP/UDP services with birth-qualified identity and TUIOS provenance",
 		Modes:        func() []core.Mode { return tuiModes },
 		Bindings:     func() []core.Binding { return defaultBindings() },
@@ -36,7 +36,7 @@ func (a *App) newOdenApp(args []string) *oden.App {
 		Manifest:     servicesManifest(),
 		Capabilities: &oden.Capabilities{
 			Name:         "o-services",
-			Version:      version,
+			Version:      Version,
 			Summary:      "Local listening services and bound ports with birth-qualified identity and TUIOS provenance",
 			Capabilities: []string{"query", "catalog", "tui"},
 		},
@@ -83,7 +83,7 @@ Notes:
 func servicesManifest() *oden.ExtManifest {
 	return &oden.ExtManifest{
 		Name:    "o-services",
-		Version: version,
+		Version: Version,
 		Schemas: []oden.ExtSchema{
 			{
 				Kind:           "services.service",
@@ -209,7 +209,7 @@ func (a *App) servicesQuery(ctx context.Context, kind string, args []string) (od
 func (a *App) exportConfig(jsonl bool) ([]byte, error) {
 	cfg := map[string]any{
 		"name":       "o-services",
-		"version":    version,
+		"version":    Version,
 		"provenance": a.provenance,
 		"loadOnOpen": a.loadOnOpen,
 		"settings":   defaultSettings,

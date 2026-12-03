@@ -249,7 +249,7 @@ func TestExtensionProtocolAndBindingsCheck(t *testing.T) {
 	if err := a.RunCLI([]string{"--version"}); err != nil {
 		t.Fatalf("--version failed: %v", err)
 	}
-	if !strings.Contains(out.String(), "o-services "+version) {
+	if !strings.Contains(out.String(), "o-services "+Version) {
 		t.Fatalf("unexpected version output: %s", out)
 	}
 
