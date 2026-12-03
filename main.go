@@ -11,8 +11,6 @@ import (
 	"ofam.dev/oden"
 )
 
-var version = "0.2.0"
-
 func main() {
 	os.Exit(oden.Report(os.Stderr, progName(), Main(os.Args[1:], os.Stdin, os.Stdout, os.Stderr)))
 }
