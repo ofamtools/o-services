@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.1.0
 
 - Deps: ochazuke v1.31.0 and oden v1.1.0 (from v1.0.0). The help window's binding filters no longer read `Binding.Hidden` (removed in ochazuke v1.26). New `TestHelpWindowMoves` opens `?` and checks `j` and `G` scroll it.
 - Fixed: `Version` (was the `version` var, fixed at `0.2.0`) is set by `-ldflags "-X main.Version=..."`, defaulting to the build's module version or VCS revision.
