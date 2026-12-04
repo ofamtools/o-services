@@ -53,7 +53,7 @@ func readMetadata(ctx context.Context) metadata {
 		return m
 	}
 	m.Panes = response.Agents
-	projects := command(ctx, "mtm", "pane", "list", "--all")
+	projects := command(ctx, "mtm", "pane", "list", "--json")
 	if err := projects.error("mtm pane list"); err != nil {
 		m.ProjectProblem = err.Error()
 		return m
